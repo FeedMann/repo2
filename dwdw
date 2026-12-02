@@ -1,0 +1,140 @@
+I measured the allocations in Step on fiona_floppy. With cohesion at the default 0.9, each frame makes 6 heap allocations (916 bytes). With cohesion off it makes 1 (768 bytes). The arcs vector accounts for the 768 bytes, and the cohesion block adds 5 more allocations (one map node and four vector growths). The 2.58 µs per frame I gave earlier is the baseline. Every gain below is expected, not measured, unless I say so.
+
+A. Speed and structure
+
+1. Persistent per-point scratch instead of arcs(n) (line 314)
+
+What: keep the arc records in the solver state and reuse them.
+Why: it's the one allocation that happens even with cohesion off.
+Cause (measured): 768 B per call. Each ArcRec carries a std::string, which makes it large and non-trivial to construct.
+Output gain: 1 allocation removed per frame, and no constructing or destroying of strings.
+
+2. Integer group ids and index ranges instead of std::string plus std::map (lines 316, 490, 512–518)
+
+What: at bake time give each group an integer id and a start/count range into one member array.
+Why: cohesion rebuilds a string-keyed tree every frame to answer a question that never changes.
+Cause (measured): 5 allocations per frame, plus a string copy per point at line 490.
+Output gain: allocations per frame go from 6 to 0, and frame time stops varying with allocator state. That consistency matters more than the average.
+
+3. Bake Configure into flat arrays
+
+What: store the points as separate arrays of k, c, L0, pivot, cone, parent and mask. Put the modulators and offsets into one op array with a start and count per point.
+Why: Step currently walks SoftPoint structs that hold strings and vectors, so it follows pointers on every read (lines 333, 352).
+Cause: the per-point structs are scattered in memory and hold heap pointers.
+Output gain: better cache use, and it makes SIMD possible. It also lets you load the rig with no parsing.
+
+4. One global time accumulator, with substeps as the outer loop (lines 393–395)
+
+What: advance all nodes together each substep.
+Why: each point has its own acc, but they all receive the same dt, so it's redundant.
+Cause: the current loop runs all substeps for point 1, then point 2, and so on. Coupling between nodes (edges, the helper chain) needs everyone's state at the same substep.
+Output gain: coupling becomes physically consistent, which sections 8 and 10 need. It also removes the hitch hack at line 280 and gives deterministic replay.
+
+5. Fewer libm calls in the substep loop
+
+What: replace the acos at line 431 with a comparison against a precomputed cos(maxAng). Bake exp(-c·h) when the point has no damping modulator, and use quaternion nlerp for the cohesion blend.
+Why: the cone limit is inactive most of the time, but acos runs on every substep for every point anyway.
+Cause: the code computes the angle before checking whether the clamp is needed.
+Output gain: expected to be a modest drop in time per substep. I haven't measured it. I'd keep the old exact path behind a flag so the JS cross-check still passes.
+
+6. Move magic numbers into data
+
+What: the hitch limit 0.1 (line 280), the substep floor 30 (line 316), the collider cap 32 (line 446), the rigid fallback k=4000 and c=60 (lines 363–364), the cone clamps (line 369), and the defaults in SpringParams.
+Why: you said nothing should be hardcoded.
+Cause: they're literals in spring.cpp, so tuning means recompiling.
+Output gain: none in speed. Per-character tuning without a rebuild, and no change in behaviour.
+B. The glued feel
+
+7. Replace the cohesion block (lines 507–536) with coupling edges
+
+What: each point swings on its own spring, and neighbours are linked by edges {a, b, k, c, maxDeltaDeg}.
+Why: the block averages rotations across the whole belly group and blends each point 90% toward that average.
+Cause (measured): all six points are in one group, so left and right are locked together too. There's also an architectural detail: line 475 stores tail and vel before cohesion runs, so the glue only changes the output pose. The simulation underneath has no coupling at all.
+Output gain: neighbours exchange energy inside the simulation, so you get travelling waves instead of one slab. The cost is more shape strain. The docs show 1.56% at cohesion 1 and 4.17% at 0. I expect edge coupling to land in between, and test_flesh is the check.
+
+8. Per-point multipliers for mass, stiffness and damping
+
+What: add massMul, stiffMul and dampMul per point, set from data (painted or from a curve).
+Why: even with cohesion off, identical points move in lockstep.
+Cause (measured): jig info shows all six points have k=191.1 and c=6.08, so they have the same frequency and the same response to the same push.
+Output gain: points ring at slightly different frequencies, which breaks the uniform look.
+C. Gradient along one bone
+
+9. Virtual helper nodes
+
+What: a per-point chain spec in the data (segment count, axis, curves over position along the bone for stiffness, damping, limit and mass). The bake generates solver nodes with no joint, each parented to the previous one.
+Why: you want less jiggle at the base and more at the tip without adding bones.
+Cause: a single bone has one rotation, so every vertex on it gets the same rotation and the same timing. A gradient needs more than one state.
+Output gain: whip and phase lag from one authored bone. It mostly reuses the existing chain support (anchor, topological order).
+
+10. Per-vertex helper weights and a bigger skin palette
+
+What: at bake time give each vertex up to 4 helper weights from its position along the chain. Append the helper matrices to the palette and blend them in the vertex shader.
+Why: the helpers exist in the solver but nothing moves the mesh with them.
+Cause: today skinning only knows about the real joints.
+Output gain: the gradient shows up on screen at almost no cost, because the vertex data is static and only a few extra matrices upload per frame.
+How to check each change
+Parity: after A, the motion must match the current solver through the compare_js harness.
+Strain: after B, test_flesh must not regress past the strain I'm willing to accept.
+Timing: the same harness I used above, so before and after are comparable.
+
+
+
+What to change (md file in repo)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Same output: I ran the old and new code over 1600 frames (400 frames in each of four configs: default, cohesion 0, cohesion 1, and hinge with cohesion 0.5), driven by a root pulse and bounce like the test harness. All 288,000 pose values matched with zero difference.
+Allocations: 6 per frame down to 0.
+Speed: 1.55–2.0 µs per frame before and 1.56–1.65 µs after, across three runs. The run-to-run noise is as large as the gain, so I won't claim a speedup. The win here is no heap traffic and consistent timing.
+One caveat: the cosMax comparison could differ from the old acos test by one float step exactly at the cone boundary. It didn't in these runs.
+Not run: the existing test suite, compare_js, and the editor. I only checked old against new with my own harness.
+What's next (sketches only, not built or tested)
+
+Per-point variation (change 8). In model.hpp, add float massMul = 1, stiffMul = 1, dampMul = 1; to SoftPoint. In Step at line ~363, multiply sp.stiffMul into k and sp.dampMul into c. This is the cheapest change that stops the six points moving in lockstep.
+
+Edge coupling (change 7). This needs the loop reordered so substeps are the outer loop:
+
+cpp
+struct CouplingEdge { int16_t a, b; float k, maxDeltaDeg; };   // SoftSetup::edges, from data
+
+// before the substep loop: compute goal[i] for every point (move that code out of the per-point loop)
+for (substep) {
+    for (int i : m_order) {
+        Vec3 coupling{};
+        for (edges touching i) coupling += e.k * ((p[j]-goal[j]) - (p[i]-goal[i]));
+        // existing step 1, with:  accel = (goal-p)*k + force + coupling;
+        // existing steps 2-4 unchanged
+    }
+}
+
+That's a Laplacian on each point's deflection, so a push at one point travels to its neighbours as a wave. The cohesion block then becomes optional. Because the order of operations changes, the output will not match the old one, so this change has to be judged with test_flesh strain numbers, not a parity test.
+
+Helper chain (changes 9 and 10). Add a ChainSpec to SoftPoint with the segment count, axis and curves. In Configure, push one extra SoftPoint per segment with joint = -1 and anchor set to the previous node. Then Step needs one change: skip the pose write when joint < 0 and store the matrix in a separate m_virtualPalette. That output is what the vertex shader reads.
+
+
+
+
+
+
+
+
+
